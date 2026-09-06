@@ -9,11 +9,15 @@ import math, os, sys
 
 # -------------------- Robust resource path (works in .exe and .py) --------------------
 def resource_path(relpath: str) -> str:
-    """
-    Return an absolute path to resource, works for dev and PyInstaller exe.
-    """
-    base = getattr(sys, "_MEIPASS", os.path.abspath("."))
-    return os.path.join(base, relpath)
+    """Resolve bundled files for source runs and PyInstaller builds."""
+    if getattr(sys, "frozen", False):
+        for base in (getattr(sys, "_MEIPASS", None), os.path.dirname(sys.executable)):
+            if base:
+                candidate = os.path.join(base, relpath)
+                if os.path.exists(candidate):
+                    return candidate
+        return os.path.join(os.path.dirname(sys.executable), relpath)
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), relpath)
 
 # ===================== NASA NeoWs CSV -> PRESETS loader =====================
 def load_presets_from_csv(csv_path, default_rho=3000.0, hazard_rho=3500.0, limit=None):
@@ -393,13 +397,16 @@ class MeteorCitySim:
         self.info.config(text=f"Energy: {E:.2f} Mt TNT  (Hiroshima ≈ {h_eq:,.0f}×)\n"
                               f"Crater: {D:.2f} km — {level}")
 
-        # table
+        # table — worst-hit provinces first
         for r in self.tree.get_children():
             self.tree.delete(r)
-        for city in sorted(TURKEY_81):
+        rows = []
+        for city in TURKEY_81:
             dens = CITY_DENSITIES_81.get(city, 60.0)
             pop_cap = CITY_POP_CAP.get(city, DEFAULT_POP_GUESS)
             dead, inj = casualties_capped(D, dens, pop_cap)
+            rows.append((dead, city, dens, pop_cap, inj))
+        for dead, city, dens, pop_cap, inj in sorted(rows, reverse=True):
             self.tree.insert("", "end", values=(city, dens, f"{pop_cap:,}", f"{dead:,}", f"{inj:,}"))
 
     def open_seismic(self):
@@ -495,6 +502,7 @@ class SeismicMapWindow:
         self.offy = 0.0
         self.dragging = False
         self.drag_start = (0,0)
+        self.drag_moved = False
 
         self.crater_km = crater_km
         self.city_points = []  # (name, x_screen, y_screen)
@@ -604,10 +612,13 @@ class SeismicMapWindow:
     def start_drag(self, e):
         self.dragging = True
         self.drag_start = (e.x, e.y)
+        self.drag_moved = False
 
     def drag_move(self, e):
         if not self.dragging: return
         dx, dy = e.x - self.drag_start[0], e.y - self.drag_start[1]
+        if abs(dx) > 3 or abs(dy) > 3:
+            self.drag_moved = True
         self.offx += dx; self.offy += dy
         self.drag_start = (e.x, e.y)
         self.redraw()
@@ -634,6 +645,8 @@ class SeismicMapWindow:
         self.redraw()
 
     def on_click(self, e):
+        if self.drag_moved:
+            return
         # nearest city (<=25 px)
         nearest, best = None, 1e18
         for name, x, y in self.city_points:
@@ -683,6 +696,8 @@ class NeedsPlanner:
         tk.Spinbox(controls, from_=1, to=120, textvariable=self.days_var, width=5).pack(side="left", padx=6)
         tk.Button(controls, text="Compute", command=self.render, bg="#0f172a", fg=CLR_ACCENT,
                   activebackground="#111827", activeforeground=CLR_TEXT, relief="flat").pack(side="left", padx=8)
+        tk.Button(controls, text="Export CSV", command=self.export_csv, bg="#0f172a", fg=CLR_ACCENT,
+                  activebackground="#111827", activeforeground=CLR_TEXT, relief="flat").pack(side="left", padx=8)
 
         self.txt = tk.Text(self.top, bg="#0b1220", fg=CLR_TEXT, insertbackground=CLR_TEXT,
                            font=("Consolas", 11), borderwidth=0, highlightthickness=0)
@@ -690,8 +705,65 @@ class NeedsPlanner:
 
         self.render()
 
+    def _plan_rows(self):
+        try:
+            days = max(1, int(self.days_var.get()))
+        except (ValueError, tk.TclError):
+            messagebox.showerror("Error", "Enter a valid number of days (1–120).")
+            return None
+        rows = []
+        for city in sorted(TURKEY_81):
+            dens = CITY_DENSITIES_81.get(city, 60.0)
+            pop_cap = CITY_POP_CAP.get(city, DEFAULT_POP_GUESS)
+            dead, inj = casualties_capped(self.D_km, dens, pop_cap)
+            displaced = min(pop_cap, dead + inj)
+            rows.append({
+                "city": city,
+                "pop_cap": pop_cap,
+                "displaced": displaced,
+                "tents": (displaced + 3) // 4,
+                "water_l": displaced * 2 * days,
+                "calories": displaced * 2500 * days,
+                "medkits": (displaced + 49) // 50,
+                "toilets": (displaced + 19) // 20,
+                "blankets": displaced,
+                "powerbanks": (displaced + 9) // 10,
+                "days": days,
+            })
+        return rows
+
+    def export_csv(self):
+        from tkinter import filedialog
+        import csv
+        rows = self._plan_rows()
+        if not rows:
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("CSV", "*.csv")],
+            initialfile="needs_plan.csv",
+        )
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow([
+                "city", "pop_cap", "displaced", "tents", "water_l",
+                "calories", "medkits", "toilets", "blankets", "powerbanks", "days",
+            ])
+            for row in rows:
+                w.writerow([
+                    row["city"], row["pop_cap"], row["displaced"], row["tents"],
+                    row["water_l"], row["calories"], row["medkits"], row["toilets"],
+                    row["blankets"], row["powerbanks"], row["days"],
+                ])
+        messagebox.showinfo("Exported", f"Saved to {path}")
+
     def render(self):
-        days = max(1, int(self.days_var.get()))
+        rows = self._plan_rows()
+        if not rows:
+            return
+        days = rows[0]["days"]
         lines = []
         lines.append(f"Crater diameter used: {self.D_km:.2f} km")
         lines.append(f"Days: {days}\n")
@@ -699,23 +771,10 @@ class NeedsPlanner:
         sep    = "---------------+-----------+-----------+-------+----------+----------------+---------+---------+----------+-----------"
         lines.append(header); lines.append(sep)
 
-        for city in sorted(TURKEY_81):
-            dens = CITY_DENSITIES_81.get(city, 60.0)
-            pop_cap = CITY_POP_CAP.get(city, DEFAULT_POP_GUESS)
-            dead, inj = casualties_capped(self.D_km, dens, pop_cap)
-            displaced = min(pop_cap, dead + inj)
-
-            tents      = (displaced + 3)//4
-            water_l    = displaced * 2 * days
-            calories   = displaced * 2500 * days
-            medkits    = (displaced + 49)//50
-            toilets    = (displaced + 19)//20
-            blankets   = displaced
-            powerbanks = (displaced + 9)//10
-
+        for row in rows:
             lines.append(
-                f"{city:<15} | {pop_cap:>9,} | {displaced:>9,} | {tents:>5,} | {water_l:>8,} | "
-                f"{calories:>14,} | {medkits:>7,} | {toilets:>7,} | {blankets:>8,} | {powerbanks:>9,}"
+                f"{row['city']:<15} | {row['pop_cap']:>9,} | {row['displaced']:>9,} | {row['tents']:>5,} | {row['water_l']:>8,} | "
+                f"{row['calories']:>14,} | {row['medkits']:>7,} | {row['toilets']:>7,} | {row['blankets']:>8,} | {row['powerbanks']:>9,}"
             )
 
         self.txt.delete("1.0", "end")
