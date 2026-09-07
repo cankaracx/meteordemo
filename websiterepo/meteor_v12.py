@@ -4,16 +4,24 @@
 # Files (same folder): turkey_map.gif (optional), neo_feed.csv (optional)
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
+import csv
 import math, os, sys
 
 # -------------------- Robust resource path (works in .exe and .py) --------------------
 def resource_path(relpath: str) -> str:
-    """
-    Return an absolute path to resource, works for dev and PyInstaller exe.
-    """
-    base = getattr(sys, "_MEIPASS", os.path.abspath("."))
-    return os.path.join(base, relpath)
+    """Return an absolute path to a data file next to the script, exe, or PyInstaller bundle."""
+    bases = []
+    if getattr(sys, "frozen", False):
+        bases.append(getattr(sys, "_MEIPASS", ""))
+        bases.append(os.path.dirname(sys.executable))
+    bases.append(os.path.dirname(os.path.abspath(__file__)))
+    bases.append(os.path.abspath("."))
+    for base in (b for b in bases if b):
+        candidate = os.path.join(base, relpath)
+        if os.path.exists(candidate):
+            return candidate
+    return os.path.join(next(b for b in bases if b), relpath)
 
 # ===================== NASA NeoWs CSV -> PRESETS loader =====================
 def load_presets_from_csv(csv_path, default_rho=3000.0, hazard_rho=3500.0, limit=None):
@@ -241,6 +249,12 @@ class MeteorCitySim:
                                          values=list(PRESETS.keys()), state="readonly")
         self.preset_combo.pack(fill="x", pady=4)
         self.preset_combo.bind("<<ComboboxSelected>>", lambda _e: self.apply_preset())
+        tk.Label(box, text="Filter presets:", fg=CLR_TEXT, bg=CLR_PANEL,
+                 font=("Segoe UI", 9)).pack(anchor="w", pady=(6,0))
+        self.preset_filter = tk.StringVar()
+        filt = ttk.Entry(box, textvariable=self.preset_filter)
+        filt.pack(fill="x", pady=4)
+        self.preset_filter.trace_add("write", self.filter_presets)
         tk.Button(box, text="Apply", command=self.apply_preset,
                   bg="#0f172a", fg=CLR_ACCENT2, activebackground="#111827",
                   activeforeground=CLR_TEXT, relief="flat").pack(anchor="e")
@@ -274,12 +288,17 @@ class MeteorCitySim:
                         font=("Segoe UI", 10, "bold"))
         cols = ("City","Dens(/km²)","PopCap","Dead","Injured")
         self.tree = ttk.Treeview(side, columns=cols, show="headings", height=18, style="Treeview")
-        for c in cols: self.tree.heading(c, text=c)
+        for c in cols:
+            self.tree.heading(c, text=c, command=lambda col=c: self.sort_table(col))
         self.tree.pack(fill="both", expand=True, padx=12, pady=12)
+        tk.Button(side, text="Export table (CSV)", command=self.export_table, **btn_style).pack(fill="x", padx=12, pady=(0,8))
 
         # First draw
         self.last_D = None
         self.last_E_Mt = None
+        self._rows = []
+        self._sort_col = "Dead"
+        self._sort_rev = True
         self.canvas.bind("<Configure>", lambda e: self.draw_scene(self.last_D))
 
     def apply_preset(self):
@@ -303,8 +322,8 @@ class MeteorCitySim:
             return
 
         PRESETS.update(added)
+        self.filter_presets()
         all_keys = list(PRESETS.keys())
-        self.preset_combo["values"] = all_keys
         current = self.preset_var.get()
         if current not in PRESETS and all_keys:
             self.preset_var.set(all_keys[0])
@@ -393,14 +412,49 @@ class MeteorCitySim:
         self.info.config(text=f"Energy: {E:.2f} Mt TNT  (Hiroshima ≈ {h_eq:,.0f}×)\n"
                               f"Crater: {D:.2f} km — {level}")
 
-        # table
-        for r in self.tree.get_children():
-            self.tree.delete(r)
-        for city in sorted(TURKEY_81):
+        self._rows = []
+        for city in TURKEY_81:
             dens = CITY_DENSITIES_81.get(city, 60.0)
             pop_cap = CITY_POP_CAP.get(city, DEFAULT_POP_GUESS)
             dead, inj = casualties_capped(D, dens, pop_cap)
+            self._rows.append((city, dens, pop_cap, dead, inj))
+        self.refresh_table()
+
+    def filter_presets(self, *_):
+        q = self.preset_filter.get().strip().lower()
+        keys = [k for k in PRESETS if q in k.lower()] if q else list(PRESETS.keys())
+        self.preset_combo["values"] = keys
+        if keys and self.preset_var.get() not in keys:
+            self.preset_var.set(keys[0])
+
+    def sort_table(self, col):
+        if self._sort_col == col:
+            self._sort_rev = not self._sort_rev
+        else:
+            self._sort_col = col
+            self._sort_rev = col != "City"
+        self.refresh_table()
+
+    def refresh_table(self):
+        idx = {"City": 0, "Dens(/km²)": 1, "PopCap": 2, "Dead": 3, "Injured": 4}[self._sort_col]
+        rows = sorted(self._rows, key=lambda r: r[idx] if idx else r[0].casefold(), reverse=self._sort_rev)
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for city, dens, pop_cap, dead, inj in rows:
             self.tree.insert("", "end", values=(city, dens, f"{pop_cap:,}", f"{dead:,}", f"{inj:,}"))
+
+    def export_table(self):
+        if not self._rows:
+            messagebox.showinfo("Info", "Run IMPACT first."); return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["City", "Density_per_km2", "PopCap", "Dead", "Injured"])
+            for row in self._rows:
+                w.writerow(row)
+        messagebox.showinfo("Saved", path)
 
     def open_seismic(self):
         if not self.last_D:
@@ -495,6 +549,7 @@ class SeismicMapWindow:
         self.offy = 0.0
         self.dragging = False
         self.drag_start = (0,0)
+        self.drag_moved = 0
 
         self.crater_km = crater_km
         self.city_points = []  # (name, x_screen, y_screen)
@@ -604,10 +659,12 @@ class SeismicMapWindow:
     def start_drag(self, e):
         self.dragging = True
         self.drag_start = (e.x, e.y)
+        self.drag_moved = 0
 
     def drag_move(self, e):
         if not self.dragging: return
         dx, dy = e.x - self.drag_start[0], e.y - self.drag_start[1]
+        self.drag_moved += abs(dx) + abs(dy)
         self.offx += dx; self.offy += dy
         self.drag_start = (e.x, e.y)
         self.redraw()
@@ -634,6 +691,8 @@ class SeismicMapWindow:
         self.redraw()
 
     def on_click(self, e):
+        if self.drag_moved > 6:
+            return
         # nearest city (<=25 px)
         nearest, best = None, 1e18
         for name, x, y in self.city_points:
@@ -683,6 +742,8 @@ class NeedsPlanner:
         tk.Spinbox(controls, from_=1, to=120, textvariable=self.days_var, width=5).pack(side="left", padx=6)
         tk.Button(controls, text="Compute", command=self.render, bg="#0f172a", fg=CLR_ACCENT,
                   activebackground="#111827", activeforeground=CLR_TEXT, relief="flat").pack(side="left", padx=8)
+        tk.Button(controls, text="Save CSV", command=self.export_csv, bg="#0f172a", fg=CLR_ACCENT,
+                  activebackground="#111827", activeforeground=CLR_TEXT, relief="flat").pack(side="left", padx=8)
 
         self.txt = tk.Text(self.top, bg="#0b1220", fg=CLR_TEXT, insertbackground=CLR_TEXT,
                            font=("Consolas", 11), borderwidth=0, highlightthickness=0)
@@ -699,6 +760,7 @@ class NeedsPlanner:
         sep    = "---------------+-----------+-----------+-------+----------+----------------+---------+---------+----------+-----------"
         lines.append(header); lines.append(sep)
 
+        rows = []
         for city in sorted(TURKEY_81):
             dens = CITY_DENSITIES_81.get(city, 60.0)
             pop_cap = CITY_POP_CAP.get(city, DEFAULT_POP_GUESS)
@@ -712,6 +774,7 @@ class NeedsPlanner:
             toilets    = (displaced + 19)//20
             blankets   = displaced
             powerbanks = (displaced + 9)//10
+            rows.append((city, pop_cap, displaced, tents, water_l, calories, medkits, toilets, blankets, powerbanks))
 
             lines.append(
                 f"{city:<15} | {pop_cap:>9,} | {displaced:>9,} | {tents:>5,} | {water_l:>8,} | "
@@ -720,6 +783,22 @@ class NeedsPlanner:
 
         self.txt.delete("1.0", "end")
         self.txt.insert("1.0", "\n".join(lines))
+        self._export_rows = rows
+
+    def export_csv(self):
+        rows = getattr(self, "_export_rows", None)
+        if not rows:
+            self.render()
+            rows = self._export_rows
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["City", "PopCap", "Displaced", "Tents", "Water_L", "Calories_kcal", "MedKits", "Toilets", "Blankets", "Powerbanks"])
+            for r in rows:
+                w.writerow(r)
+        messagebox.showinfo("Saved", path)
 
 # =========================== POPULATION EDITOR ===========================
 class PopEditor:
