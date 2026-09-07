@@ -4,7 +4,7 @@
 # Files (same folder): turkey_map.gif (optional), neo_feed.csv (optional)
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 import math, os, sys
 
 # -------------------- Robust resource path (works in .exe and .py) --------------------
@@ -264,6 +264,26 @@ class MeteorCitySim:
                              justify="left", fg=CLR_TEXT, bg=CLR_PANEL, font=("Consolas", 10))
         self.info.pack(anchor="w", padx=12, pady=8)
 
+        # Result tools
+        tools = tk.Frame(side, bg=CLR_PANEL)
+        tools.pack(fill="x", padx=12, pady=(2, 0))
+        tk.Label(tools, text="Filter cities", fg=CLR_ACCENT2, bg=CLR_PANEL,
+                 font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        search_row = tk.Frame(tools, bg=CLR_PANEL)
+        search_row.pack(fill="x", pady=(3, 5))
+        self.city_filter = tk.StringVar()
+        self.city_filter.trace_add("write", lambda *_: self.render_results())
+        ttk.Entry(search_row, textvariable=self.city_filter).pack(side="left", fill="x", expand=True)
+        tk.Button(search_row, text="Clear", command=lambda: self.city_filter.set(""),
+                  bg="#0f172a", fg=CLR_ACCENT2, activebackground="#111827",
+                  activeforeground=CLR_TEXT, relief="flat").pack(side="left", padx=(6, 0))
+        tk.Button(search_row, text="Export CSV", command=self.export_results,
+                  bg="#0f172a", fg=CLR_WARN, activebackground="#111827",
+                  activeforeground=CLR_TEXT, relief="flat").pack(side="left", padx=(6, 0))
+        self.result_count = tk.Label(tools, text="Run an impact to compare cities",
+                                     fg="#94a3b8", bg=CLR_PANEL, font=("Segoe UI", 9))
+        self.result_count.pack(anchor="w")
+
         # Table (81 cities)
         style = ttk.Style()
         try: style.theme_use("clam")
@@ -272,15 +292,25 @@ class MeteorCitySim:
                         fieldbackground="#0b1220", rowheight=22, bordercolor=CLR_GRID, borderwidth=0)
         style.configure("Treeview.Heading", background="#0f172a", foreground=CLR_ACCENT,
                         font=("Segoe UI", 10, "bold"))
+        style.map("Treeview", background=[("selected", "#1d4ed8")], foreground=[("selected", "#ffffff")])
         cols = ("City","Dens(/km²)","PopCap","Dead","Injured")
         self.tree = ttk.Treeview(side, columns=cols, show="headings", height=18, style="Treeview")
-        for c in cols: self.tree.heading(c, text=c)
+        self.sort_column = "City"
+        self.sort_reverse = False
+        self.result_rows = []
+        for c in cols:
+            self.tree.heading(c, text=c, command=lambda column=c: self.sort_results(column))
+        self.tree.column("City", width=120, anchor="w")
+        for c in cols[1:]:
+            self.tree.column(c, width=88, anchor="e")
         self.tree.pack(fill="both", expand=True, padx=12, pady=12)
 
         # First draw
         self.last_D = None
         self.last_E_Mt = None
         self.canvas.bind("<Configure>", lambda e: self.draw_scene(self.last_D))
+        root.bind("<Control-Return>", lambda _e: self.impact())
+        root.bind("<Control-s>", lambda _e: self.export_results())
 
     def apply_preset(self):
         p = PRESETS.get(self.preset_var.get())
@@ -362,6 +392,11 @@ class MeteorCitySim:
             cx, cy = (left+right)//2, (top+bottom)//2
             r = (D_km * px_per_km) / 2.0
             r = max(4, min(r, (right-left)*0.45))
+            affected_r = max(12, min(D_km * 3.0 * px_per_km, (right-left)*0.48))
+            c.create_oval(cx-affected_r, cy-affected_r, cx+affected_r, cy+affected_r,
+                          outline=CLR_WARN, width=2, dash=(7, 5))
+            c.create_text(cx+affected_r, cy, text="  estimated affected zone",
+                          anchor="w", fill=CLR_WARN, font=("Segoe UI", 9, "bold"))
             c.create_oval(cx-r, cy-r, cx+r, cy+r, outline=CLR_ACCENT2, width=3)
             c.create_oval(cx-r*0.94, cy-r*0.94, cx+r*0.94, cy+r*0.94, fill="#0b2e4f", outline="")
             if self.last_E_Mt is not None:
@@ -393,14 +428,79 @@ class MeteorCitySim:
         self.info.config(text=f"Energy: {E:.2f} Mt TNT  (Hiroshima ≈ {h_eq:,.0f}×)\n"
                               f"Crater: {D:.2f} km — {level}")
 
-        # table
-        for r in self.tree.get_children():
-            self.tree.delete(r)
+        # Province comparison table
+        self.result_rows = []
         for city in sorted(TURKEY_81):
             dens = CITY_DENSITIES_81.get(city, 60.0)
             pop_cap = CITY_POP_CAP.get(city, DEFAULT_POP_GUESS)
             dead, inj = casualties_capped(D, dens, pop_cap)
-            self.tree.insert("", "end", values=(city, dens, f"{pop_cap:,}", f"{dead:,}", f"{inj:,}"))
+            self.result_rows.append((city, dens, pop_cap, dead, inj))
+        self.render_results()
+
+    def visible_results(self):
+        query = self.city_filter.get().strip().casefold()
+        rows = [
+            row for row in self.result_rows
+            if not query or query in row[0].casefold()
+        ]
+        column_index = {
+            "City": 0, "Dens(/km²)": 1, "PopCap": 2, "Dead": 3, "Injured": 4
+        }[self.sort_column]
+        rows.sort(
+            key=lambda row: row[column_index].casefold()
+            if column_index == 0 else row[column_index],
+            reverse=self.sort_reverse,
+        )
+        return rows
+
+    def render_results(self):
+        if not hasattr(self, "tree"):
+            return
+        rows = self.visible_results()
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for city, dens, pop_cap, dead, injured in rows:
+            self.tree.insert(
+                "", "end",
+                values=(city, f"{dens:g}", f"{pop_cap:,}", f"{dead:,}", f"{injured:,}")
+            )
+        total = len(self.result_rows)
+        self.result_count.config(
+            text=f"Showing {len(rows)} of {total} province scenarios"
+            if total else "Run an impact to compare cities"
+        )
+
+    def sort_results(self, column):
+        if self.sort_column == column:
+            self.sort_reverse = not self.sort_reverse
+        else:
+            self.sort_column = column
+            self.sort_reverse = False
+        self.render_results()
+
+    def export_results(self):
+        rows = self.visible_results()
+        if not rows:
+            messagebox.showinfo("Export", "Run an impact before exporting results.")
+            return
+        output_path = filedialog.asksaveasfilename(
+            title="Export impact scenarios",
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv")],
+            initialfile="meteor-impact-scenarios.csv",
+        )
+        if not output_path:
+            return
+        import csv
+        try:
+            with open(output_path, "w", newline="", encoding="utf-8") as output:
+                writer = csv.writer(output)
+                writer.writerow(("City", "Density / km²", "Population cap", "Dead", "Injured"))
+                writer.writerows(rows)
+        except OSError as error:
+            messagebox.showerror("Export failed", str(error))
+            return
+        messagebox.showinfo("Export complete", f"Saved {len(rows)} scenarios.")
 
     def open_seismic(self):
         if not self.last_D:
